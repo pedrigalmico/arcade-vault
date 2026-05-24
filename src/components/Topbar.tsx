@@ -1,18 +1,25 @@
 "use client";
 
+import { useState } from "react";
+import type { User } from "firebase/auth";
 import ThemeToggle from "./ThemeToggle";
 
 interface TopbarProps {
   search: string;
   onSearchChange: (v: string) => void;
   onUploadClick: () => void;
+  user: User;
+  onSignOut: () => Promise<void>;
 }
 
 export default function Topbar({
   search,
   onSearchChange,
   onUploadClick,
+  user,
+  onSignOut,
 }: TopbarProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
   return (
     <header className="sticky top-0 z-50 grid h-[60px] grid-cols-[220px_1fr_240px] items-center border-b border-line bg-topbar-bg px-7 backdrop-blur-[8px]">
       <div className="flex items-center gap-2.5">
@@ -60,6 +67,53 @@ export default function Topbar({
         >
           <span className="font-bold">+</span>UPLOAD
         </button>
+        <div className="relative">
+          <button
+            onClick={() => setMenuOpen((v) => !v)}
+            className="flex h-8 w-8 cursor-pointer items-center justify-center overflow-hidden rounded-full border border-line-strong bg-panel"
+            title={user.displayName || user.email || "Account"}
+          >
+            {user.photoURL ? (
+              <img
+                src={user.photoURL}
+                alt=""
+                className="h-full w-full object-cover"
+                referrerPolicy="no-referrer"
+              />
+            ) : (
+              <span className="font-mono text-[10px] font-bold text-ink-mid">
+                {(user.displayName || user.email || "?")[0].toUpperCase()}
+              </span>
+            )}
+          </button>
+          {menuOpen && (
+            <>
+              <div
+                className="fixed inset-0 z-[60]"
+                onClick={() => setMenuOpen(false)}
+              />
+              <div className="absolute right-0 top-full z-[61] mt-1.5 w-[200px] border border-line bg-panel shadow-lg">
+                <div className="border-b border-line px-4 py-3">
+                  <div className="truncate text-[12px] font-medium text-ink">
+                    {user.displayName}
+                  </div>
+                  <div className="truncate font-mono text-[10px] text-ink-faint">
+                    {user.email}
+                  </div>
+                </div>
+                <button
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onSignOut();
+                  }}
+                  className="w-full cursor-pointer border-none bg-transparent px-4 py-2.5 text-left font-mono text-[10px] uppercase tracking-[0.12em] text-ink-mid transition-colors hover:bg-panel-hover hover:text-ink"
+                >
+                  SIGN OUT
+                </button>
+              </div>
+            </>
+          )}
+        </div>
       </div>
     </header>
   );

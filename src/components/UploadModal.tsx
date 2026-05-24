@@ -1,32 +1,45 @@
 "use client";
 
 import { useState, useRef, useCallback } from "react";
-import { ref, uploadBytesResumable, getDownloadURL } from "firebase/storage";
-import { collection, addDoc, serverTimestamp } from "firebase/firestore";
-import { db, storage } from "@/lib/firebase";
+import { addDocRest } from "@/lib/firestore-rest";
+import { compressImage } from "@/lib/cloudinary";
 import { CATEGORIES, type Asset } from "@/lib/types";
-import { getCategoryFolder, formatFileSize } from "@/lib/utils";
-import { X, Upload, FileUp, CheckCircle, AlertCircle, Trash2 } from "lucide-react";
+import { formatFileSize } from "@/lib/utils";
+import {
+  X,
+  Upload,
+  FileUp,
+  CheckCircle,
+  AlertCircle,
+  Trash2,
+  Zap,
+} from "lucide-react";
 
 interface UploadModalProps {
   open: boolean;
   onClose: () => void;
 }
 
-interface FileStatus {
+interface FileEntry {
   file: File;
+  originalSize: number;
+  compressedSize?: number;
   progress: number;
-  status: "pending" | "uploading" | "done" | "error";
+  status: "pending" | "compressing" | "uploading" | "done" | "error";
   error?: string;
 }
 
+// Cloudinary free tier: 10MB per file (after compression)
+const MAX_FILE_SIZE = 10 * 1024 * 1024;
+
 export default function UploadModal({ open, onClose }: UploadModalProps) {
-  const [files, setFiles] = useState<FileStatus[]>([]);
+  const [files, setFiles] = useState<FileEntry[]>([]);
   const [category, setCategory] = useState<Asset["category"]>("images");
   const [tags, setTags] = useState("");
   const [uploader, setUploader] = useState("mico");
   const [uploading, setUploading] = useState(false);
   const [dragActive, setDragActive] = useState(false);
+  const [totalSaved, setTotalSaved] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const totalFiles = files.length;
@@ -41,6 +54,7 @@ export default function UploadModal({ open, onClose }: UploadModalProps) {
     setFiles([]);
     setTags("");
     setUploading(false);
+    setTotalSaved(0);
   }, []);
 
   function handleClose() {
@@ -57,8 +71,9 @@ export default function UploadModal({ open, onClose }: UploadModalProps) {
   }
 
   function addFiles(newFiles: FileList | File[]) {
-    const additions: FileStatus[] = Array.from(newFiles).map((file) => ({
+    const additions: FileEntry[] = Array.from(newFiles).map((file) => ({
       file,
+      originalSize: file.size,
       progress: 0,
       status: "pending" as const,
     }));
@@ -87,100 +102,115 @@ export default function UploadModal({ open, onClose }: UploadModalProps) {
     setFiles((prev) => prev.filter((f) => f.status !== "done"));
   }
 
-  function uploadSingleFile(
-    fileStatus: FileStatus,
-    index: number,
-    parsedTags: string[],
-    folder: string,
-    uploaderName: string
-  ): Promise<void> {
-    return new Promise((resolve) => {
-      const { file } = fileStatus;
-
-      setFiles((prev) =>
-        prev.map((f, i) => (i === index ? { ...f, status: "uploading" as const } : f))
-      );
-
-      const storageRef = ref(storage, `${folder}${Date.now()}_${file.name}`);
-      const uploadTask = uploadBytesResumable(storageRef, file);
-
-      uploadTask.on(
-        "state_changed",
-        (snap) => {
-          const pct = Math.round(
-            (snap.bytesTransferred / snap.totalBytes) * 100
-          );
-          setFiles((prev) =>
-            prev.map((f, i) => (i === index ? { ...f, progress: pct } : f))
-          );
-        },
-        (error) => {
-          setFiles((prev) =>
-            prev.map((f, i) =>
-              i === index
-                ? { ...f, status: "error" as const, progress: 0, error: error.message }
-                : f
-            )
-          );
-          resolve();
-        },
-        async () => {
-          try {
-            const fileUrl = await getDownloadURL(uploadTask.snapshot.ref);
-            await addDoc(collection(db, "assets"), {
-              filename: file.name,
-              category,
-              tags: parsedTags,
-              dateAdded: serverTimestamp(),
-              fileUrl,
-              uploadedBy: uploaderName,
-              fileSize: file.size,
-              fileType: file.type,
-            });
-            setFiles((prev) =>
-              prev.map((f, i) =>
-                i === index ? { ...f, status: "done" as const, progress: 100 } : f
-              )
-            );
-          } catch (err) {
-            setFiles((prev) =>
-              prev.map((f, i) =>
-                i === index
-                  ? { ...f, status: "error" as const, error: String(err) }
-                  : f
-              )
-            );
-          }
-          resolve();
-        }
-      );
-    });
+  function updateFile(index: number, update: Partial<FileEntry>) {
+    setFiles((prev) =>
+      prev.map((f, i) => (i === index ? { ...f, ...update } : f))
+    );
   }
 
   async function handleUpload() {
     if (files.length === 0) return;
     setUploading(true);
+    setTotalSaved(0);
 
-    const folder = getCategoryFolder(category);
     const parsedTags = tags
       .split(",")
       .map((t) => t.trim())
       .filter(Boolean);
     const uploaderName = uploader || "mico";
+    const cat = category;
 
-    const pending = files
-      .map((f, i) => ({ f, i }))
-      .filter(({ f }) => f.status === "pending" || f.status === "error");
+    const toUpload: number[] = [];
+    files.forEach((f, i) => {
+      if (f.status === "pending" || f.status === "error") {
+        toUpload.push(i);
+      }
+    });
 
-    // Upload 3 at a time for speed
-    const concurrency = 3;
-    for (let start = 0; start < pending.length; start += concurrency) {
-      const batch = pending.slice(start, start + concurrency);
-      await Promise.all(
-        batch.map(({ f, i }) =>
-          uploadSingleFile(f, i, parsedTags, folder, uploaderName)
-        )
-      );
+    let saved = 0;
+
+    for (const idx of toUpload) {
+      const entry = files[idx];
+      if (!entry) continue;
+      let { file } = entry;
+
+      try {
+        // Step 1: Compress image
+        updateFile(idx, { status: "compressing", progress: 5 });
+
+        const { compressed, savedBytes, skipped } = await compressImage(file);
+        if (!skipped) {
+          file = compressed;
+          saved += savedBytes;
+          setTotalSaved(saved);
+          updateFile(idx, {
+            compressedSize: compressed.size,
+            progress: 15,
+          });
+        } else {
+          updateFile(idx, { progress: 15 });
+        }
+
+        // Check size after compression
+        if (file.size > MAX_FILE_SIZE) {
+          throw new Error(
+            `Still too large after compression (${formatFileSize(file.size)})`
+          );
+        }
+
+        // Step 2: Upload to Cloudinary
+        updateFile(idx, { status: "uploading", progress: 20 });
+
+        const cloudName = process.env.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME;
+        const resourceType = file.type.startsWith("video/")
+          ? "video"
+          : file.type.startsWith("image/")
+            ? "image"
+            : "raw";
+
+        const formData = new FormData();
+        formData.append("file", file);
+        formData.append("upload_preset", "arcade_vault");
+        formData.append("folder", `arcade-vault/${cat}`);
+
+        const res = await fetch(
+          `https://api.cloudinary.com/v1_1/${cloudName}/${resourceType}/upload`,
+          { method: "POST", body: formData }
+        );
+
+        updateFile(idx, { progress: 70 });
+
+        if (!res.ok) {
+          const errData = await res.json().catch(() => null);
+          throw new Error(
+            errData?.error?.message || `Upload failed (${res.status})`
+          );
+        }
+
+        const data = await res.json();
+
+        updateFile(idx, { progress: 85 });
+
+        // Step 3: Save metadata to Firestore
+        await addDocRest("assets", {
+          filename: entry.file.name,
+          category: cat,
+          tags: parsedTags,
+          fileUrl: data.secure_url,
+          uploadedBy: uploaderName,
+          fileSize: data.bytes,
+          originalSize: entry.originalSize,
+          fileType: entry.file.type,
+        });
+
+        updateFile(idx, { status: "done", progress: 100 });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`Upload failed for ${entry.file.name}:`, msg);
+        updateFile(idx, { status: "error", progress: 0, error: msg });
+      }
+
+      await new Promise((r) => setTimeout(r, 200));
     }
 
     setUploading(false);
@@ -188,7 +218,8 @@ export default function UploadModal({ open, onClose }: UploadModalProps) {
 
   if (!open) return null;
 
-  const allDone = totalFiles > 0 && doneCount + errorCount === totalFiles && !uploading;
+  const allDone =
+    totalFiles > 0 && doneCount + errorCount === totalFiles && !uploading;
 
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-sm">
@@ -231,7 +262,7 @@ export default function UploadModal({ open, onClose }: UploadModalProps) {
             Drop files here or click to browse
           </span>
           <span className="mt-1 font-mono text-[10px] uppercase tracking-[0.12em] text-ink-faint">
-            SELECT MULTIPLE · ANY FORMAT
+            AUTO-COMPRESSED · ANY SIZE
           </span>
         </div>
 
@@ -247,6 +278,10 @@ export default function UploadModal({ open, onClose }: UploadModalProps) {
                   <CheckCircle className="h-3.5 w-3.5 shrink-0 text-green-500" />
                 ) : f.status === "error" ? (
                   <AlertCircle className="h-3.5 w-3.5 shrink-0 text-red-500" />
+                ) : f.status === "compressing" ? (
+                  <Zap className="h-3.5 w-3.5 shrink-0 animate-pulse text-amber-400" />
+                ) : f.status === "uploading" ? (
+                  <div className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-accent border-t-transparent" />
                 ) : (
                   <FileUp className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
                 )}
@@ -255,13 +290,40 @@ export default function UploadModal({ open, onClose }: UploadModalProps) {
                   {f.file.name}
                 </span>
 
+                {/* Size info with compression savings */}
                 <span className="font-mono text-[10px] text-ink-faint">
-                  {formatFileSize(f.file.size)}
+                  {f.compressedSize && f.compressedSize < f.originalSize ? (
+                    <>
+                      <span className="line-through opacity-50">
+                        {formatFileSize(f.originalSize)}
+                      </span>{" "}
+                      <span className="text-green-500">
+                        {formatFileSize(f.compressedSize)}
+                      </span>
+                    </>
+                  ) : (
+                    formatFileSize(f.originalSize)
+                  )}
                 </span>
+
+                {f.status === "compressing" && (
+                  <span className="font-mono text-[10px] text-amber-400">
+                    COMPRESSING
+                  </span>
+                )}
 
                 {f.status === "uploading" && (
                   <span className="w-10 text-right font-mono text-[10px] text-accent-ink">
                     {f.progress}%
+                  </span>
+                )}
+
+                {f.status === "error" && (
+                  <span
+                    className="max-w-[120px] truncate font-mono text-[9px] text-red-500"
+                    title={f.error}
+                  >
+                    {f.error}
                   </span>
                 )}
 
@@ -299,19 +361,29 @@ export default function UploadModal({ open, onClose }: UploadModalProps) {
         )}
 
         {allDone && (
-          <div className="mb-4 flex items-center gap-2">
-            <CheckCircle className="h-4 w-4 text-green-500" />
-            <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-green-500">
-              {doneCount} UPLOADED
-              {errorCount > 0 && ` · ${errorCount} FAILED`}
-            </span>
-            {doneCount > 0 && (
-              <button
-                onClick={clearDone}
-                className="ml-auto cursor-pointer border-none bg-transparent font-mono text-[10px] uppercase tracking-[0.1em] text-ink-mid hover:text-accent-ink"
-              >
-                CLEAR DONE
-              </button>
+          <div className="mb-4 flex flex-col gap-1.5">
+            <div className="flex items-center gap-2">
+              <CheckCircle className="h-4 w-4 text-green-500" />
+              <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-green-500">
+                {doneCount} UPLOADED
+                {errorCount > 0 && ` · ${errorCount} FAILED`}
+              </span>
+              {doneCount > 0 && (
+                <button
+                  onClick={clearDone}
+                  className="ml-auto cursor-pointer border-none bg-transparent font-mono text-[10px] uppercase tracking-[0.1em] text-ink-mid hover:text-accent-ink"
+                >
+                  CLEAR DONE
+                </button>
+              )}
+            </div>
+            {totalSaved > 0 && (
+              <div className="flex items-center gap-1.5 pl-6">
+                <Zap className="h-3 w-3 text-green-500" />
+                <span className="font-mono text-[10px] text-green-500">
+                  SAVED {formatFileSize(totalSaved)} WITH COMPRESSION
+                </span>
+              </div>
             )}
           </div>
         )}
@@ -365,7 +437,7 @@ export default function UploadModal({ open, onClose }: UploadModalProps) {
         </div>
 
         {/* Submit */}
-        <div className="mt-6 flex gap-3">
+        <div className="mt-6">
           {allDone ? (
             <button
               onClick={handleClose}
@@ -376,12 +448,16 @@ export default function UploadModal({ open, onClose }: UploadModalProps) {
           ) : (
             <button
               onClick={handleUpload}
-              disabled={files.length === 0 || uploading || files.every((f) => f.status === "done")}
+              disabled={
+                files.length === 0 ||
+                uploading ||
+                files.every((f) => f.status === "done")
+              }
               className="w-full cursor-pointer bg-accent py-3 font-sans text-[11px] font-bold uppercase tracking-[0.16em] text-upload-text transition-colors hover:bg-upload-hover disabled:cursor-not-allowed disabled:opacity-40"
             >
               {uploading
                 ? `UPLOADING · ${doneCount}/${totalFiles}`
-                : `UPLOAD ${files.filter((f) => f.status === "pending" || f.status === "error").length} ASSET${files.filter((f) => f.status === "pending" || f.status === "error").length !== 1 ? "S" : ""}`}
+                : `UPLOAD ${files.filter((f) => f.status === "pending" || f.status === "error").length} ASSETS`}
             </button>
           )}
         </div>

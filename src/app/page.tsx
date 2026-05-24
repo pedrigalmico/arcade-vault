@@ -1,12 +1,13 @@
 "use client";
 
 import { useState, useMemo, useCallback, useEffect } from "react";
-import { doc, deleteDoc } from "firebase/firestore";
-import { ref, deleteObject } from "firebase/storage";
-import { db, storage } from "@/lib/firebase";
+import { useRouter } from "next/navigation";
+import { deleteDocRest } from "@/lib/firestore-rest";
 import { useAssets } from "@/lib/hooks";
+import { useAuth } from "@/lib/auth-context";
+import { getAssetUrl } from "@/lib/utils";
+import { thumbnailUrl } from "@/lib/cloudinary";
 import type { Asset } from "@/lib/types";
-import { getCategoryFolder } from "@/lib/utils";
 
 import Topbar from "@/components/Topbar";
 import Sidebar from "@/components/Sidebar";
@@ -16,17 +17,35 @@ import UploadModal from "@/components/UploadModal";
 import DeleteDialog from "@/components/DeleteDialog";
 
 type SortMode = "recent" | "name" | "size";
+type ViewMode = "grid" | "clean";
 
 export default function Home() {
+  const { user, loading: authLoading, signOut } = useAuth();
+  const router = useRouter();
+
+  useEffect(() => {
+    if (!authLoading && !user) router.replace("/login");
+  }, [user, authLoading, router]);
   const [activeCategory, setActiveCategory] =
     useState<Asset["category"]>("images");
   const [activeTags, setActiveTags] = useState<Set<string>>(new Set());
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<SortMode>("recent");
+  const [view, setView] = useState<ViewMode>("grid");
   const [uploadOpen, setUploadOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Asset | null>(null);
 
-  const { assets, loading } = useAssets();
+  const { assets, loading, refresh } = useAssets();
+
+  if (authLoading || !user) {
+    return (
+      <div className="flex min-h-screen items-center justify-center">
+        <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-ink-faint">
+          LOADING VAULT…
+        </span>
+      </div>
+    );
+  }
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -81,17 +100,12 @@ export default function Home() {
   async function handleDelete() {
     if (!deleteTarget) return;
     try {
-      await deleteDoc(doc(db, "assets", deleteTarget.id));
-      const folder = getCategoryFolder(deleteTarget.category);
-      const filename = deleteTarget.fileUrl.split("%2F").pop()?.split("?")[0];
-      if (filename) {
-        const storageRef = ref(storage, `${folder}${decodeURIComponent(filename)}`);
-        await deleteObject(storageRef).catch(() => {});
-      }
+      await deleteDocRest(`assets/${deleteTarget.id}`);
     } catch (err) {
       console.error("Delete failed:", err);
     }
     setDeleteTarget(null);
+    refresh();
   }
 
   return (
@@ -100,6 +114,8 @@ export default function Home() {
         search={search}
         onSearchChange={setSearch}
         onUploadClick={() => setUploadOpen(true)}
+        user={user}
+        onSignOut={signOut}
       />
 
       <div className="mx-auto grid max-w-[1440px] grid-cols-[220px_1fr]">
@@ -186,6 +202,17 @@ export default function Home() {
                   {s}
                 </button>
               ))}
+              <div className="ml-1.5 flex border border-line-strong">
+                {(["grid", "clean"] as ViewMode[]).map((v) => (
+                  <button
+                    key={v}
+                    onClick={() => setView(v)}
+                    className={`cursor-pointer border-none px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.12em] transition-colors ${view === v ? "bg-view-toggle-bg text-accent-ink" : "bg-transparent text-ink-mid"}`}
+                  >
+                    {v}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
 
@@ -204,6 +231,39 @@ export default function Home() {
               <div className="mt-2 font-mono text-[10px] uppercase tracking-[0.12em] text-ink-faint">
                 Clear tags or adjust the search to widen the view.
               </div>
+            </div>
+          ) : view === "clean" ? (
+            <div className="animate-panel-in grid grid-cols-5 gap-6 max-[1240px]:grid-cols-4 max-[900px]:grid-cols-3">
+              {filtered.map((asset, i) => (
+                <div
+                  key={asset.id}
+                  className="animate-fade-in group relative"
+                  style={{ animationDelay: `${i * 20}ms` }}
+                >
+                  {asset.fileType.startsWith("image/") ? (
+                    <img
+                      src={thumbnailUrl(getAssetUrl(asset), 400)}
+                      alt={asset.filename}
+                      className="h-auto w-full object-contain"
+                      loading="lazy"
+                    />
+                  ) : (
+                    <div className="flex aspect-square items-center justify-center bg-panel">
+                      <span className="font-mono text-[10px] uppercase text-ink-faint">
+                        {asset.fileType.split("/")[1]}
+                      </span>
+                    </div>
+                  )}
+                  {/* Hover overlay with filename + actions */}
+                  <div className="pointer-events-none absolute inset-x-0 bottom-0 translate-y-1 opacity-0 transition-all group-hover:translate-y-0 group-hover:opacity-100">
+                    <div className="pointer-events-auto bg-ribbon-bg-strong px-2 py-1.5 backdrop-blur-sm">
+                      <div className="truncate font-mono text-[9px] uppercase tracking-[0.06em] text-ink-mid">
+                        {asset.filename}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
             </div>
           ) : (
             <div className="animate-panel-in grid grid-cols-4 gap-3.5 max-[1240px]:grid-cols-3">
@@ -227,7 +287,7 @@ export default function Home() {
         </main>
       </div>
 
-      <UploadModal open={uploadOpen} onClose={() => setUploadOpen(false)} />
+      <UploadModal open={uploadOpen} onClose={() => { setUploadOpen(false); refresh(); }} />
       <DeleteDialog
         asset={deleteTarget}
         onConfirm={handleDelete}

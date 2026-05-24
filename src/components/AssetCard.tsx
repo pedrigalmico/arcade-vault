@@ -2,7 +2,8 @@
 
 import { Download, Eye, Trash2, Film, Image, Smile, Share2 } from "lucide-react";
 import type { Asset } from "@/lib/types";
-import { formatFileSize, formatDate } from "@/lib/utils";
+import { formatFileSize, formatDate, downloadFile, getAssetUrl } from "@/lib/utils";
+import { thumbnailUrl } from "@/lib/cloudinary";
 
 interface AssetCardProps {
   asset: Asset;
@@ -33,17 +34,16 @@ function isPreviewableVideo(fileType: string) {
 }
 
 export default function AssetCard({ asset, index, onDelete }: AssetCardProps) {
-  const dateObj = asset.dateAdded?.toDate?.() ?? new Date();
+  const dateObj = asset.dateAdded ? new Date(asset.dateAdded) : new Date();
+  const url = getAssetUrl(asset);
+  const thumb = thumbnailUrl(url, 600); // optimized for grid
 
   function handleDownload() {
-    const a = document.createElement("a");
-    a.href = asset.fileUrl;
-    a.download = asset.filename;
-    a.target = "_blank";
-    a.rel = "noopener noreferrer";
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+    downloadFile(url, asset.filename); // downloads original quality
+  }
+
+  function handleView() {
+    window.open(url, "_blank"); // opens original quality
   }
 
   return (
@@ -54,14 +54,14 @@ export default function AssetCard({ asset, index, onDelete }: AssetCardProps) {
       <div className="relative aspect-[4/3] overflow-hidden bg-thumb-bg">
         {isPreviewableImage(asset.fileType) ? (
           <img
-            src={asset.fileUrl}
+            src={thumb}
             alt={asset.filename}
             className="h-full w-full object-cover"
             loading="lazy"
           />
         ) : isPreviewableVideo(asset.fileType) ? (
           <video
-            src={asset.fileUrl}
+            src={url}
             className="h-full w-full object-cover"
             muted
             preload="metadata"
@@ -77,14 +77,12 @@ export default function AssetCard({ asset, index, onDelete }: AssetCardProps) {
         </span>
 
         <div className="absolute top-2.5 right-2.5 flex gap-1.5 opacity-0 -translate-y-0.5 transition-all group-hover:opacity-100 group-hover:translate-y-0">
-          <a
-            href={asset.fileUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="grid h-[26px] w-[26px] place-items-center bg-ribbon-bg text-ink transition-colors hover:bg-ribbon-bg-strong hover:text-accent-ink"
+          <button
+            onClick={handleView}
+            className="grid h-[26px] w-[26px] cursor-pointer place-items-center border-none bg-ribbon-bg text-ink transition-colors hover:bg-ribbon-bg-strong hover:text-accent-ink"
           >
             <Eye className="h-3.5 w-3.5" />
-          </a>
+          </button>
           <button
             onClick={handleDownload}
             className="grid h-[26px] w-[26px] cursor-pointer place-items-center border-none bg-ribbon-bg text-ink transition-colors hover:bg-ribbon-bg-strong hover:text-accent-ink"

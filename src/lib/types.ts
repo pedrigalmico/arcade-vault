@@ -1,12 +1,11 @@
-import type { Timestamp } from "firebase/firestore";
-
 export interface Asset {
   id: string;
   filename: string;
   category: "images" | "video" | "stickers" | "social";
   tags: string[];
-  dateAdded: Timestamp;
-  fileUrl: string;
+  dateAdded: string; // ISO timestamp string from REST API
+  fileUrl: string; // Cloudinary CDN URL
+  fileData?: string; // legacy base64 (old uploads)
   uploadedBy: string;
   fileSize: number;
   fileType: string;

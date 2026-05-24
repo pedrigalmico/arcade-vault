@@ -16,6 +16,25 @@ export function formatDate(date: Date): string {
     .toUpperCase();
 }
 
-export function getCategoryFolder(category: string): string {
-  return `uploads/${category}/`;
+export async function downloadFile(url: string, filename: string) {
+  try {
+    const res = await fetch(url);
+    const blob = await res.blob();
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = blobUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(blobUrl);
+  } catch {
+    // Fallback: open in new tab
+    window.open(url, "_blank");
+  }
+}
+
+/** Get the display URL for an asset (supports both Cloudinary and legacy base64) */
+export function getAssetUrl(asset: { fileUrl?: string; fileData?: string }): string {
+  return asset.fileUrl || asset.fileData || "";
 }

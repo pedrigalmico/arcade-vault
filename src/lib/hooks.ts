@@ -1,36 +1,50 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import {
-  collection,
-  onSnapshot,
-  query,
-  orderBy,
-  where,
-  type QueryConstraint,
-} from "firebase/firestore";
-import { db } from "./firebase";
+import { useState, useEffect, useCallback } from "react";
+import { fetchCollectionRest } from "./firestore-rest";
 import type { Asset } from "./types";
 
-export function useAssets(category?: Asset["category"]) {
+export function useAssets() {
   const [assets, setAssets] = useState<Asset[]>([]);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    const constraints: QueryConstraint[] = [orderBy("dateAdded", "desc")];
-    if (category) {
-      constraints.unshift(where("category", "==", category));
-    }
+  const fetchAssets = useCallback(async () => {
+    try {
+      const docs = await fetchCollectionRest("assets");
+      const mapped: Asset[] = docs.map((doc) => {
+        const d = doc.data;
+        return {
+          id: doc.id,
+          filename: (d.filename as string) || "",
+          category: (d.category as Asset["category"]) || "images",
+          tags: (d.tags as string[]) || [],
+          dateAdded: d.dateAdded,
+          fileUrl: (d.fileUrl as string) || "",
+          fileData: (d.fileData as string) || undefined,
+          uploadedBy: (d.uploadedBy as string) || "",
+          fileSize: (d.fileSize as number) || 0,
+          fileType: (d.fileType as string) || "",
+        } as Asset;
+      });
 
-    const q = query(collection(db, "assets"), ...constraints);
-    const unsub = onSnapshot(q, (snap) => {
-      const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Asset);
-      setAssets(docs);
+      mapped.sort((a, b) => {
+        const dateA = typeof a.dateAdded === "string" ? a.dateAdded : "";
+        const dateB = typeof b.dateAdded === "string" ? b.dateAdded : "";
+        return dateB.localeCompare(dateA);
+      });
+
+      setAssets(mapped);
+    } catch (err) {
+      console.error("Failed to fetch assets:", err);
+    } finally {
       setLoading(false);
-    });
+    }
+  }, []);
 
-    return unsub;
-  }, [category]);
+  // Fetch once on mount — no polling
+  useEffect(() => {
+    fetchAssets();
+  }, [fetchAssets]);
 
-  return { assets, loading };
+  return { assets, loading, refresh: fetchAssets };
 }
